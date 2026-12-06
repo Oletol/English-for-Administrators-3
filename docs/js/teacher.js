@@ -35,7 +35,7 @@ const T = {
   groupFilter: null,
   showCorrect: ls.get("showCorrect", "1") === "1",
   tests: [], testsLoaded: false, testSel: null, attempts: [], testRes: {}, testContent: {},
-  testImportStatus: "",
+  testImportStatus: "", testImportDraft: "", testImportFileName: "",
   unsub: [], ctxUnsub: [],
   practice: {},          // unitId -> {exId: {itemId: value}}: what the teacher types in the unit (kept in this tab only)
   mistOpen: new Set(),   // exercises whose list of students' mistakes is open
@@ -1113,7 +1113,18 @@ document.addEventListener("change", (e) => {
   }
   if (e.target.id === "test-import-file") {
     const f = e.target.files[0];
-    if (f) f.text().then((t) => { const el = $("#test-import-text"); if (el) el.value = t; });
+    if (f) f.text().then((t) => {
+      T.testImportDraft = t;
+      T.testImportFileName = f.name;
+      const el = $("#test-import-text"); if (el) el.value = t;
+      setTestImportStatus(`<b style="color:var(--ok)">✓ Loaded ${esc(f.name)}.</b> Ready to import or update.`);
+    });
+  }
+});
+document.addEventListener("input", (e) => {
+  if (e.target.id === "test-import-text") {
+    T.testImportDraft = e.target.value;
+    T.testImportFileName = "";
   }
 });
 
@@ -1650,7 +1661,7 @@ async function importStandaloneTest(updateExisting) {
   if (updateBtn) updateBtn.disabled = true;
   setTestImportStatus(updateExisting ? "Checking and updating…" : "Checking and importing…");
   try {
-    const raw = $("#test-import-text")?.value.trim();
+    const raw = ($("#test-import-text")?.value || T.testImportDraft).trim();
     if (!raw) throw new Error("Paste test JSON or choose a file.");
     let json;
     try { json = JSON.parse(raw); } catch (e) { throw new Error("The JSON has an error: " + e.message); }
@@ -1699,6 +1710,7 @@ async function importStandaloneTest(updateExisting) {
 
     T.testsLoaded = false;
     delete T.testContent[part.key];
+    T.testImportDraft = ""; T.testImportFileName = "";
     const ta = $("#test-import-text"); if (ta) ta.value = "";
     setTestImportStatus(`<b style="color:var(--ok)">✓ ${updateExisting ? "Updated" : "Imported"} ${esc(part.content.title)} at ${fmtTime(new Date())}.</b>`);
     toast(`${updateExisting ? "Test updated" : "Test imported"}: ${part.content.title}`);
@@ -1748,8 +1760,9 @@ function viewTests() {
   const head = pageHead("Teaching tools", "Tests", "Timed tests stay hidden from students until you open them for a group.");
   const importer = `<div class="box"><h3 style="margin-top:0">Import test (JSON)</h3>
     <p class="muted">Imports one test independently. Required fields: <code>unitId</code>, <code>id</code>, <code>title</code>, <code>minutes</code>, <code>rubric</code>, <code>exercises</code>. Unit content, notes, other tests and student data are left unchanged.</p>
-    <div class="row"><input type="file" id="test-import-file" accept=".json,application/json"></div>
-    <textarea class="json" id="test-import-text" placeholder='{"unitId":"u2","id":"t2","title":"Progress Test 2. Water","minutes":45,"rubric":"…","exercises":[…]}'></textarea>
+    <div class="row"><input type="file" id="test-import-file" accept=".json,application/json">
+      ${T.testImportFileName ? `<span class="muted">Loaded: <b>${esc(T.testImportFileName)}</b></span>` : ""}</div>
+    <textarea class="json" id="test-import-text" placeholder='{"unitId":"u2","id":"t2","title":"Progress Test 2. Water","minutes":45,"rubric":"…","exercises":[…]}'>${esc(T.testImportDraft)}</textarea>
     <div class="row"><button class="btn primary" data-act="test-import" id="test-import-btn">Import new test</button>
       <button class="btn" data-act="test-update" id="test-update-btn">Update existing test</button>
       <span id="test-import-status" class="muted">${T.testImportStatus || ""}</span></div>

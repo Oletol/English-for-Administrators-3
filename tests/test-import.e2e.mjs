@@ -44,7 +44,20 @@ await page.waitForSelector("#import-status >> text=Imported");
 const before = await page.evaluate(() => JSON.parse(localStorage.getItem("mock:db")));
 
 await page.click('a[href="#tools/tests"]');
-await page.fill("#test-import-text", JSON.stringify(standalone));
+await page.locator("#test-import-file").setInputFiles({
+  name: "water-test.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(standalone)),
+});
+await page.waitForFunction(() => document.querySelector("#test-import-text")?.value.includes("Progress Test 2. Water"));
+// A live Firestore snapshot redraws the page between choosing the file and clicking Import.
+// The parsed draft and filename must survive that redraw.
+await page.evaluate(() => {
+  const data = JSON.parse(localStorage.getItem("mock:db"));
+  data["groups/LIVE"] = { name: "Live group", openUnits: [], releasedUnits: [], tests: {} };
+  localStorage.setItem("mock:db", JSON.stringify(data));
+  window.dispatchEvent(new StorageEvent("storage", { key: "mock:db" }));
+});
+await page.waitForSelector("text=Loaded: water-test.json");
+assert.ok((await page.inputValue("#test-import-text")).includes("Progress Test 2. Water"), "chosen JSON survives a live redraw");
 await page.click("[data-act=test-import]");
 await page.waitForSelector("#test-import-status >> text=Imported");
 let db = await page.evaluate(() => JSON.parse(localStorage.getItem("mock:db")));
