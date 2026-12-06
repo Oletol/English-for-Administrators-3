@@ -10,7 +10,7 @@ const BASE = "http://127.0.0.1:5055";
 const SHOTS = process.env.SHOTS || "/tmp/shots-engine";
 mkdirSync(SHOTS, { recursive: true });
 const mock = readFileSync(new URL("./mock-fb.js", import.meta.url), "utf8");
-const courseText = readFileSync(new URL("../content-private/course.json", import.meta.url), "utf8");
+const courseText = readFileSync(process.env.COURSE_JSON || new URL("../content-private/course.json", import.meta.url), "utf8");
 const real = readFileSync(new URL("../docs/js/transcribe.js", import.meta.url), "utf8");
 // the speech program is not downloaded in the test: transcribeBlob returns a fixed text with typical mistakes
 const TEXT = "I think the farmers should get less water because the city need it more. The river was very low in the summer and nobody have checked the gauge.";
@@ -63,6 +63,36 @@ for (const u of ["u1", "u2"]) {
   assert.ok(!/Teaching notes|Aim<\/b>/.test(pub), "no teacher notes in " + u);
 }
 assert.ok(!JSON.stringify(stored["testContent/u1--t1"]).includes('"answer":'), "no keys in the test");
+
+step("Teacher imports and explicitly updates one standalone test without replacing unit data");
+const standalone = {
+  unitId: "u2", id: "water_smoke", title: "Water smoke test", minutes: 15, rubric: "Answer all questions.",
+  exercises: [{ id: "water_smoke_1", kind: "mcq", items: [{ id: 1, text: "Choose.", options: ["scarcity", "abundance"], answer: "scarcity" }] }],
+};
+const unitBefore = structuredClone(stored["units/u2"]);
+const keysBefore = structuredClone(stored["answerKeys/u2"]);
+await t.click('a[href="#tools/tests"]');
+await t.waitForSelector("#test-import-text");
+await t.fill("#test-import-text", JSON.stringify(standalone));
+await t.click("[data-act=test-import]");
+await t.waitForSelector("#test-import-status >> text=Imported");
+let afterStandalone = await t.evaluate(() => JSON.parse(localStorage.getItem("mock:db")));
+assert.deepEqual(afterStandalone["units/u2"], unitBefore, "standalone import keeps unit metadata");
+assert.deepEqual(afterStandalone["answerKeys/u2"].exercises, keysBefore.exercises, "standalone import keeps exercise keys");
+assert.deepEqual(afterStandalone["answerKeys/u2"].notes, keysBefore.notes, "standalone import keeps notes");
+assert.ok(!JSON.stringify(afterStandalone["testContent/u2--water_smoke"]).includes('"answer":'), "standalone test content has no answers");
+assert.equal(afterStandalone["answerKeys/u2"].tests.water_smoke.keys.water_smoke_1["1"], "scarcity", "standalone answer key stored separately");
+
+await t.fill("#test-import-text", JSON.stringify(standalone));
+await t.click("[data-act=test-import]");
+await t.waitForSelector("#test-import-status >> text=already exists");
+standalone.title = "Water smoke test updated";
+await t.fill("#test-import-text", JSON.stringify(standalone));
+await t.click("[data-act=test-update]");
+await t.waitForSelector("#test-import-status >> text=Updated");
+afterStandalone = await t.evaluate(() => JSON.parse(localStorage.getItem("mock:db")));
+assert.equal(afterStandalone["testContent/u2--water_smoke"].title, standalone.title, "explicit update changes only the selected test");
+assert.deepEqual(afterStandalone["answerKeys/u2"].exercises, keysBefore.exercises, "explicit update still keeps exercise keys");
 await t.click('a[href="#tools/groups"]'); await t.waitForSelector("#g-name");
 for (const g of ["GMU-301", "GMU-302"]) { await t.fill("#g-name", g); await t.fill("#g-code", g); await t.click("[data-act=create-group]"); await t.waitForSelector(`td:has-text('${g}')`); }
 await t.click('[data-act=set-group][data-gid="GMU-301"]').catch(() => {});
