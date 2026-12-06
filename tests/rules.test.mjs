@@ -6,7 +6,7 @@ import {
   initializeTestEnvironment, assertSucceeds, assertFails,
 } from '@firebase/rules-unit-testing';
 import {
-  doc, getDoc, setDoc, updateDoc, serverTimestamp, arrayUnion,
+  doc, getDoc, setDoc, updateDoc, serverTimestamp, arrayUnion, writeBatch,
   collection, getDocs, query, where,
 } from 'firebase/firestore';
 
@@ -146,6 +146,14 @@ test('результаты отдельных упражнений: пишет �
 
 // ---------- контрольные с ограничением времени ----------
 const KEY = 'u1--t1';
+test('преподаватель атомарно записывает отдельный тест и ключи; студент не может', async () => {
+  const teacherDb = as(T), batch = writeBatch(teacherDb);
+  batch.set(doc(teacherDb, 'testContent', KEY), { unitId: 'u1', testId: 't1', title: 'Test', exercises: [] });
+  batch.set(doc(teacherDb, 'answerKeys', 'u1'), { tests: { t1: { title: 'Test', minutes: 10, keys: {} } } }, { merge: true });
+  await assertSucceeds(batch.commit());
+  await assertFails(setDoc(doc(as(A), 'testContent', KEY), { title: 'Student overwrite' }));
+  await assertFails(setDoc(doc(as(A), 'answerKeys', 'u1'), { tests: {} }));
+});
 async function openTest(minutes = 10, extra = {}) {
   await env.withSecurityRulesDisabled(async (ctx) => {
     const db = ctx.firestore();

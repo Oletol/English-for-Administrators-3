@@ -3,7 +3,7 @@
 import {
   auth, db, onAuthStateChanged, signInWithEmailAndPassword, sendPasswordResetEmail, signOut,
   doc, getDoc, getDocs, setDoc, updateDoc, deleteDoc, onSnapshot, collection, query, where, orderBy,
-  writeBatch, arrayUnion, arrayRemove, serverTimestamp, deleteField,
+  writeBatch, runTransaction, arrayUnion, arrayRemove, serverTimestamp, deleteField,
 } from "./fb.js?v=20261108a";
 import { COURSE_TITLE } from "./firebase-config.js?v=20261108a";
 import {
@@ -18,6 +18,7 @@ import "./widgets.js?v=20261108a";
 import { initTheme } from "./theme.js?v=20261108a";
 initTheme();
 import { isWritingTask, measure, METRICS, toCSV } from "./progress.js?v=20261108a";
+import { stripExercise, splitStandaloneTest, mergeStandaloneTestKeys, isTestOpen } from "./test-import.js?v=20261206a";
 
 const $ = (s) => document.querySelector(s);
 const ls = {
@@ -34,6 +35,7 @@ const T = {
   groupFilter: null,
   showCorrect: ls.get("showCorrect", "1") === "1",
   tests: [], testsLoaded: false, testSel: null, attempts: [], testRes: {}, testContent: {},
+  testImportStatus: "",
   unsub: [], ctxUnsub: [],
   practice: {},          // unitId -> {exId: {itemId: value}}: what the teacher types in the unit (kept in this tab only)
   mistOpen: new Set(),   // exercises whose list of students' mistakes is open
@@ -1109,6 +1111,10 @@ document.addEventListener("change", (e) => {
     const f = e.target.files[0];
     if (f) f.text().then((t) => { $("#import-text").value = t; });
   }
+  if (e.target.id === "test-import-file") {
+    const f = e.target.files[0];
+    if (f) f.text().then((t) => { const el = $("#test-import-text"); if (el) el.value = t; });
+  }
 });
 
 document.addEventListener("click", (e) => {
@@ -1163,6 +1169,8 @@ document.addEventListener("click", (e) => {
     "lesson-del": () => deleteLesson(b.dataset.date),
     "att": () => toggleAbsent(b.dataset.date, b.dataset.uid),
     "import": () => importCourse(),
+    "test-import": () => importStandaloneTest(false),
+    "test-update": () => importStandaloneTest(true),
     "delete-unit": () => deleteUnit(u),
     "create-group": () => createGroup(),
     "load-users": () => loadAllUsers(),
@@ -1446,27 +1454,6 @@ function viewContent() {
   <table class="t"><tr><th>#</th><th>id</th><th>Unit</th><th>Status</th><th></th></tr>${rows || `<tr><td colspan="5" class="muted">The course is empty. Import a JSON file.</td></tr>`}</table>`;
 }
 
-// Strip the answers out of one exercise: returns the exercise for students and its keys
-function stripExercise(b, seen, where) {
-  if (!b.id || seen.has(b.id)) throw new Error(`Missing or repeated exercise id “${b.id}” (${where})`);
-  seen.add(b.id);
-  if (!KIND_LABEL[b.kind]) throw new Error(`Exercise ${b.id}: unknown kind “${b.kind}” (gap | match | mcq | open | estimate | rate)`);
-  const keys = {};
-  const items = (b.items || []).map((it) => {
-    const { answer, ...rest } = it;
-    if (it.id === undefined) throw new Error(`Exercise ${b.id}: an item has no id`);
-    rest.id = String(it.id);
-    const k = it.kind || b.kind;
-    if (!["open", "estimate", "rate"].includes(k) && b.graded !== false && it.graded !== false) {
-      if (answer === undefined || answer === "") throw new Error(`Exercise ${b.id}, item ${it.id}: no answer`);
-      keys[rest.id] = answer;
-    }
-    else if (k === "open" && answer) keys[rest.id] = answer;   // model answer, teacher only
-    return rest;
-  });
-  return { ex: { ...b, type: "exercise", items }, keys };
-}
-
 function splitUnit(u) {
   if (!u.id || !/^[A-Za-z0-9_-]+$/.test(u.id)) throw new Error(`Invalid unit id “${u.id}” (use Latin letters, digits, - and _)`);
   if (!u.title) throw new Error(`Unit ${u.id} has no title`);
@@ -1485,7 +1472,7 @@ function splitUnit(u) {
     // a test may also contain headings (html) and a recording (audio) between its exercises
     const exercises = (t.exercises || []).map((b) => {
       if (b.type && b.type !== "exercise") return b;
-      const r = stripExercise(b, seenT, `${u.id}, test ${t.id}`); keysT[b.id] = r.keys; return r.ex;
+      const r = stripExercise(b, seenT, `${u.id}, test ${t.id}`, KIND_LABEL); keysT[b.id] = r.keys; return r.ex;
     });
     tests[t.id] = { unitId: u.id, testId: t.id, title: t.title || "Test", minutes: Number(t.minutes), rubric: t.rubric || "", exercises };
     testKeys[t.id] = { title: t.title || "Test", minutes: Number(t.minutes), keys: keysT };
@@ -1498,7 +1485,7 @@ function splitUnit(u) {
     for (const b of s.blocks || []) {
       if (b.type === "teacher-note") { (notes[s.id] ??= []).push({ at: blocks.length, html: b.html }); continue; }
       if (b.type !== "exercise") { blocks.push(b); continue; }
-      const r = stripExercise(b, seen, u.id);
+      const r = stripExercise(b, seen, u.id, KIND_LABEL);
       keys[b.id] = r.keys;
       blocks.push(r.ex);
     }
@@ -1651,6 +1638,82 @@ async function createGroup() {
 // ================================================================== Timed tests
 // Tests are described in course.json (unit.tests) and stored apart from the book:
 // testContent/{unitId--testId} — questions; answerKeys/{unitId}.tests — keys.
+function setTestImportStatus(html) {
+  T.testImportStatus = html;
+  const el = $("#test-import-status");
+  if (el) el.innerHTML = html;
+}
+
+async function importStandaloneTest(updateExisting) {
+  const createBtn = $("#test-import-btn"), updateBtn = $("#test-update-btn");
+  if (createBtn) createBtn.disabled = true;
+  if (updateBtn) updateBtn.disabled = true;
+  setTestImportStatus(updateExisting ? "Checking and updating…" : "Checking and importing…");
+  try {
+    const raw = $("#test-import-text")?.value.trim();
+    if (!raw) throw new Error("Paste test JSON or choose a file.");
+    let json;
+    try { json = JSON.parse(raw); } catch (e) { throw new Error("The JSON has an error: " + e.message); }
+    const part = splitStandaloneTest(json, KIND_LABEL);
+    if (!T.units.some((u) => u.id === part.unitId)) throw new Error(`Unit “${part.unitId}” does not exist. Import the unit first.`);
+    if (isTestOpen(T.groups, part.key)) throw new Error("This test is open for a group. Close it before changing it.");
+
+    const [attempts, results] = await Promise.all([
+      getDocs(query(collection(db, "testAttempts"), where("testKey", "==", part.key))),
+      getDocs(query(collection(db, "testResults"), where("testKey", "==", part.key))),
+    ]);
+    if (!attempts.empty || !results.empty) throw new Error("This test id already has student attempts or results. Use a new test id so the existing student data stays meaningful.");
+
+    if (updateExisting) {
+      if (!confirm(`Update the existing test “${part.content.title}” (${part.key})?\n\nOnly this test's questions and keys will change. The unit and other tests will not be changed.`)) {
+        setTestImportStatus("Update cancelled.");
+        return;
+      }
+    }
+
+    const unitRef = doc(db, "units", part.unitId);
+    const keysRef = doc(db, "answerKeys", part.unitId);
+    const contentRef = doc(db, "testContent", part.key);
+    const groupRefs = T.groups.map((g) => doc(db, "groups", g.id));
+    await runTransaction(db, async (tx) => {
+      // All reads happen before either document is written, so content and keys
+      // are committed together or not at all.
+      const unitSnap = await tx.get(unitRef);
+      const keysSnap = await tx.get(keysRef);
+      const contentSnap = await tx.get(contentRef);
+      const groupSnaps = [];
+      for (const ref of groupRefs) groupSnaps.push(await tx.get(ref));
+
+      if (!unitSnap.exists()) throw new Error(`Unit “${part.unitId}” does not exist. Import the unit first.`);
+      const oldKeys = keysSnap.exists() ? keysSnap.data() : {};
+      const duplicate = contentSnap.exists() || !!oldKeys.tests?.[part.testId];
+      if (duplicate && !updateExisting) throw new Error(`Test id “${part.testId}” already exists in unit ${part.unitId}. Use “Update existing test” deliberately, or choose a new id.`);
+      if (!duplicate && updateExisting) throw new Error(`Test id “${part.testId}” does not exist in unit ${part.unitId}. Use “Import new test”.`);
+      if (isTestOpen(groupSnaps.filter((s) => s.exists()).map((s) => s.data()), part.key)) {
+        throw new Error("This test was opened for a group while the import was being checked. Close it before changing it.");
+      }
+
+      tx.set(contentRef, part.content);
+      tx.set(keysRef, mergeStandaloneTestKeys(oldKeys, part.testId, part.keyEntry));
+    });
+
+    T.testsLoaded = false;
+    delete T.testContent[part.key];
+    const ta = $("#test-import-text"); if (ta) ta.value = "";
+    setTestImportStatus(`<b style="color:var(--ok)">✓ ${updateExisting ? "Updated" : "Imported"} ${esc(part.content.title)} at ${fmtTime(new Date())}.</b>`);
+    toast(`${updateExisting ? "Test updated" : "Test imported"}: ${part.content.title}`);
+    render(true);
+  } catch (e) {
+    console.error(e);
+    T.lastError = friendlyError(e);
+    setTestImportStatus(`<b style="color:var(--bad)">The test import did not work:</b> ${esc(T.lastError)}`);
+    toast("Error: " + T.lastError, 6000);
+  } finally {
+    if (createBtn) createBtn.disabled = false;
+    if (updateBtn) updateBtn.disabled = false;
+  }
+}
+
 async function loadTests() {
   if (T.testsLoading) return;
   T.testsLoading = true;
@@ -1683,9 +1746,18 @@ setInterval(() => { if (route().tool === "tests" && T.testSel) render(); }, 5000
 function viewTests() {
   const g = group();
   const head = pageHead("Teaching tools", "Tests", "Timed tests stay hidden from students until you open them for a group.");
-  if (!g) return head + `<div class="box">First create a group in <a href="#tools/groups">Groups &amp; students</a>.</div>`;
-  if (!T.testsLoaded) { loadTests(); return head + `<p class="muted">Loading…</p>`; }
-  if (!T.tests.length) return head + `<div class="box">There are no tests in the course yet. Tests are added to a unit in the course file (<code>"tests"</code>) and imported in <a href="#tools/content">Course content</a>.</div>`;
+  const importer = `<div class="box"><h3 style="margin-top:0">Import test (JSON)</h3>
+    <p class="muted">Imports one test independently. Required fields: <code>unitId</code>, <code>id</code>, <code>title</code>, <code>minutes</code>, <code>rubric</code>, <code>exercises</code>. Unit content, notes, other tests and student data are left unchanged.</p>
+    <div class="row"><input type="file" id="test-import-file" accept=".json,application/json"></div>
+    <textarea class="json" id="test-import-text" placeholder='{"unitId":"u2","id":"t2","title":"Progress Test 2. Water","minutes":45,"rubric":"…","exercises":[…]}'></textarea>
+    <div class="row"><button class="btn primary" data-act="test-import" id="test-import-btn">Import new test</button>
+      <button class="btn" data-act="test-update" id="test-update-btn">Update existing test</button>
+      <span id="test-import-status" class="muted">${T.testImportStatus || ""}</span></div>
+    <p class="muted" style="font-size:13px">A duplicate id is rejected by the first button. Updating is a separate confirmed action and is blocked while the test is open or if attempts/results already exist.</p>
+  </div>`;
+  if (!g) return head + importer + `<div class="box">First create a group in <a href="#tools/groups">Groups &amp; students</a>.</div>`;
+  if (!T.testsLoaded) { loadTests(); return head + importer + `<p class="muted">Loading…</p>`; }
+  if (!T.tests.length) return head + importer + `<div class="box">There are no tests in the course yet. Import a standalone test above, or add tests to the course file and import it in <a href="#tools/content">Course content</a>.</div>`;
   if (T.testSel) subscribeAttempts();
   const rows = T.tests.map((t) => {
     const cfg = g.tests?.[t.key];
@@ -1705,7 +1777,7 @@ function viewTests() {
         <button class="btn small" data-act="test-select" data-key="${esc(t.key)}">Details</button>
       </td></tr>`;
   }).join("");
-  return head + `<table class="t"><tr><th>Test</th><th>Time</th><th>Group ${esc(g.name)}</th><th></th></tr>${rows}</table>
+  return head + importer + `<table class="t"><tr><th>Test</th><th>Time</th><th>Group ${esc(g.name)}</th><th></th></tr>${rows}</table>
     ${T.testSel ? testDetail(g) : ""}`;
 }
 

@@ -129,6 +129,18 @@ export function writeBatch() {
     async commit() { for (const op of ops) await op(); },
   };
 }
+export async function runTransaction(_db, fn) {
+  const ops = [];
+  const tx = {
+    get: (ref) => getDoc(ref),
+    set: (ref, data, opts) => ops.push(() => setDoc(ref, data, opts)),
+    update: (ref, data) => ops.push(() => updateDoc(ref, data)),
+    delete: (ref) => ops.push(() => deleteDoc(ref)),
+  };
+  const result = await fn(tx);
+  for (const op of ops) await op();
+  return result;
+}
 
 const listeners = new Set();
 export function onSnapshot(ref, next) {
